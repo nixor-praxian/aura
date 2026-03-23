@@ -3,20 +3,40 @@
 ## What this is
 Aura is an autonomous AI agent that operates as a team member inside RealAdvisor's Slack workspace. It handles bug triage, data analysis, team coordination, and self-improvement.
 
+## Monorepo structure
+This is a pnpm workspace monorepo. Run `pnpm install` at the root.
+
+- `packages/db/` — shared database package (`@aura/db`): Drizzle schema, migrations, migration runner
+- `apps/api/` — Hono API deployed on Vercel (Slack bot, cron jobs, tools)
+- `apps/dashboard/` — Next.js admin dashboard
+- `apps/web/` — marketing site / blog
+- `content/` — blog posts and Mintlify documentation
+
 ## Tech stack
 - **Runtime:** Vercel serverless functions (Node.js, TypeScript)
-- **Framework:** Hono for HTTP routing
+- **Framework:** Hono for HTTP routing (API), Next.js (dashboard)
 - **AI:** Vercel AI SDK with Anthropic Claude models (via AI Gateway)
 - **Database:** PostgreSQL with Drizzle ORM + pgvector for embeddings
 - **Integrations:** Slack API (Bot + User tokens), GitHub, BigQuery, Google Workspace (Gmail, Calendar, Directory), SendGrid
 - **Sandbox:** e2b sandboxed Linux VM for code execution
 
 ## Key directories
-- `src/` — all source code
-- `src/tools/` — Slack, BigQuery, notes, jobs, email, calendar, canvas, sandbox tools
-- `src/lib/` — shared libraries (Slack client, Gmail, temporal, formatting)
-- `src/db/` — Drizzle schema and database access
-- `drizzle/` — database migrations
+- `packages/db/src/schema.ts` — single source of truth for database schema
+- `packages/db/drizzle/` — database migrations
+- `packages/db/drizzle.config.ts` — Drizzle Kit configuration
+- `apps/api/src/` — API source code
+- `apps/api/src/tools/` — Slack, BigQuery, notes, jobs, email, calendar, canvas, sandbox tools
+- `apps/api/src/lib/` — shared libraries (Slack client, Gmail, temporal, formatting)
+- `apps/api/src/db/client.ts` — database client (imports schema from `@aura/db`)
+- `apps/dashboard/src/` — dashboard source code
+
+## Database workflow
+```bash
+pnpm db:generate    # generate migrations from schema changes
+pnpm db:migrate     # apply pending migrations
+pnpm db:push        # push schema directly (dev only)
+pnpm db:studio      # open Drizzle Studio
+```
 
 ## Conventions
 - TypeScript strict mode
@@ -24,6 +44,7 @@ Aura is an autonomous AI agent that operates as a team member inside RealAdvisor
 - Slack message formatting uses mrkdwn (not markdown)
 - ISO 8601 timestamps in user's timezone throughout
 - Environment variables configured in Vercel, some injected into sandbox at runtime
+- Import schema types via `import { ... } from "@aura/db/schema"`
 
 ## Tool documentation convention
 - Tool `description` fields are the **primary source** of "when/how to use" guidance for the LLM
@@ -34,4 +55,38 @@ Aura is an autonomous AI agent that operates as a team member inside RealAdvisor
 - Slack's `chat.update` has a 40K character limit — messages get truncated
 - pgvector columns must all use the same dimensions (1536)
 - The sandbox (e2b) is a separate environment from Vercel — env vars don't automatically cross over
-- Drizzle migrations must be applied manually after schema changes
+- Schema lives in `packages/db/` — both apps import from `@aura/db/schema`
+
+## Architecture: API-Only Dashboard
+- The dashboard (`apps/dashboard`) is a **pure client** of the API — it MUST NOT hold `DATABASE_URL`, import `drizzle-orm` for queries, or access Postgres directly
+- All data flows through the Hono API at `/api/dashboard/*`, authenticated with `DASHBOARD_API_SECRET`
+- Dashboard server actions are thin `fetch()` wrappers using `apps/dashboard/src/lib/api.ts`
+- API routes live in `apps/api/src/routes/dashboard/` with shared auth middleware in `index.ts`
+- When adding a new dashboard feature, add an API endpoint first, then call it from the dashboard
+
+## Multi-Channel LLM Pipeline
+- All LLM responses go through `createAgenticStream()` in `apps/api/src/pipeline/generate.ts`
+- This applies `prepareStep` middleware (thinking, effort, escalation, pruning) uniformly across channels
+- Channel connectors handle delivery only — NEVER configure model behavior (providerOptions, thinking) in connector code
+- New channels must use `createAgenticStream()`, not raw `streamText()`
+
+## Drizzle migration rules (CRITICAL)
+- **Every SQL migration file with multiple statements MUST have `--> statement-breakpoint` appended to the END of each statement line (same line, not a separate line).**
+- The journal has `breakpoints: true`, so Drizzle uses these markers to split the file into individual SQL commands.
+- Without the markers, Drizzle concatenates all statements into one string, and Postgres rejects multi-statement execution.
+- Example of a correct multi-statement migration:
+```sql
+ALTER TABLE "notes" ADD COLUMN "summary" text;--> statement-breakpoint
+ALTER TABLE "notes" ADD COLUMN "inject_in_context" boolean NOT NULL DEFAULT false;--> statement-breakpoint
+UPDATE "notes" SET "inject_in_context" = true WHERE "category" = 'skill';
+```
+- Single-statement migrations (one CREATE TABLE, one ALTER TABLE) do NOT need the marker.
+- **This is the #1 cause of failed Vercel builds.** Always check migration files before committing.
+
+## Multi-tenancy: workspace_id on every table (CRITICAL)
+Every table MUST include a `workspace_id` column using the `workspaceId()` helper from `packages/db/src/schema.ts`. This enables multi-workspace tenant isolation.
+
+- Use `workspaceId: workspaceId().references(() => workspaces.id)` on every new table
+- Unique constraints must be composite with `workspace_id` (e.g. `uniqueIndex("my_table_workspace_name_idx").on(table.workspaceId, table.name)`)
+- The `workspaces` table itself is the only exception
+- Never create a table without `workspace_id` -- it will break multi-tenant isolation and require a migration to fix later
